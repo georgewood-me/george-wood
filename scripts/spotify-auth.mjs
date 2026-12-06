@@ -12,7 +12,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const ENV_FILE = new URL("../.env.local", import.meta.url);
 const REDIRECT_URI = "http://127.0.0.1:8888/callback";
-const SCOPE = "user-read-currently-playing";
+const SCOPE = "user-read-currently-playing user-read-recently-played";
 
 const envText = readFileSync(ENV_FILE, "utf8");
 const env = Object.fromEntries(

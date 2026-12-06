@@ -4,8 +4,8 @@ import { LASTFM_PUBLIC_KEY, parseRecentTrack, recentTrackUrl, type Track } from 
 export const dynamic = "force-dynamic";
 
 // What's playing right now comes from Spotify, which knows straight away, even on speakers
-// that report to Last.fm late (like the Sonos). When nothing is playing, or Spotify isn't
-// set up, the last track comes from Last.fm as before.
+// that report to Last.fm late (like the Sonos). When nothing is playing, the last track also
+// comes from Spotify. Last.fm is the last resort, though its API now needs a Pro subscription.
 
 // Access tokens last an hour, so keep one between requests while the server is warm
 let spotifyToken: { value: string; expires: number } | null = null;
@@ -61,14 +61,38 @@ async function spotifyNowPlaying(problems: Problems): Promise<Track | null | und
   // Paused music, podcasts and ads fall through to Last.fm's last track
   if (!data.is_playing || data.currently_playing_type !== "track" || !item) return null;
 
-  const images: { url: string }[] = item.album?.images ?? [];
+  return spotifyTrack(item, true);
+}
+
+type SpotifyItem = { name: string; artists: { name: string }[]; album?: { images?: { url: string }[] } };
+
+function spotifyTrack(item: SpotifyItem, nowPlaying: boolean): Track {
+  const images = item.album?.images ?? [];
   return {
     title: item.name,
-    artist: item.artists.map((a: { name: string }) => a.name).join(", "),
-    nowPlaying: true,
+    artist: item.artists.map((a) => a.name).join(", "),
+    nowPlaying,
     image: images.at(-1)?.url ?? "",
     imageLarge: images[0]?.url ?? "",
   };
+}
+
+// The most recent track Spotify has finished playing (needs the user-read-recently-played scope)
+async function spotifyLastPlayed(problems: Problems): Promise<Track | null> {
+  const token = await spotifyAccessToken(problems);
+  if (!token) return null;
+
+  const res = await fetch("https://api.spotify.com/v1/me/player/recently-played?limit=1", {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    problems.push(`spotify recent: ${res.status}`);
+    return null;
+  }
+
+  const item = (await res.json()).items?.[0]?.track;
+  return item ? spotifyTrack(item, false) : null;
 }
 
 async function lastfmRecent(problems: Problems): Promise<Track | null> {
@@ -89,7 +113,10 @@ async function lastfmRecent(problems: Problems): Promise<Track | null> {
 export async function GET() {
   const problems: Problems = [];
   const live = await spotifyNowPlaying(problems).catch((e) => (problems.push(`spotify: ${e}`), undefined));
-  let track = live ?? (await lastfmRecent(problems).catch((e) => (problems.push(`lastfm: ${e}`), null)));
+  let track =
+    live ??
+    (await spotifyLastPlayed(problems).catch((e) => (problems.push(`spotify recent: ${e}`), null))) ??
+    (await lastfmRecent(problems).catch((e) => (problems.push(`lastfm: ${e}`), null)));
   // Last.fm keeps calling a track "now playing" for a while after it's paused or stopped,
   // so once Spotify has said nothing is playing, its last track is only ever "Last played"
   if (live === null && track) track = { ...track, nowPlaying: false };
