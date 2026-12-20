@@ -6,6 +6,8 @@ export interface Track {
   nowPlaying: boolean;
   image: string;
   imageLarge: string;
+  // From Spotify only: the track's page
+  url?: string;
 }
 
 // The read-only key the page has always used to ask Last.fm from the browser

@@ -64,7 +64,12 @@ async function spotifyNowPlaying(problems: Problems): Promise<Track | null | und
   return spotifyTrack(item, true);
 }
 
-type SpotifyItem = { name: string; artists: { name: string }[]; album?: { images?: { url: string }[] } };
+type SpotifyItem = {
+  name: string;
+  artists: { name: string }[];
+  album?: { images?: { url: string }[] };
+  external_urls?: { spotify?: string };
+};
 
 function spotifyTrack(item: SpotifyItem, nowPlaying: boolean): Track {
   const images = item.album?.images ?? [];
@@ -74,6 +79,7 @@ function spotifyTrack(item: SpotifyItem, nowPlaying: boolean): Track {
     nowPlaying,
     image: images.at(-1)?.url ?? "",
     imageLarge: images[0]?.url ?? "",
+    url: item.external_urls?.spotify,
   };
 }
 

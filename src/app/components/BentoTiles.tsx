@@ -2,12 +2,13 @@
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import Image from "next/image";
+import { createPortal } from "react-dom";
 import { SoundWaves, useRecentTrack } from "./NowPlaying";
 import { useNottingham, WEATHER_ICONS, WEATHER_LABELS } from "./Weather";
 import { projects } from "./projects";
 import { testimonials } from "./testimonials";
 import { FilmCard, useRecentFilms } from "./Films";
-import { PRESETS } from "./ControlPanel";
+import { PRESETS, centreOf } from "./ControlPanel";
 import { WeatherBackdrop, DotGrid, ColourDrift } from "./TileBackdrops";
 import { BlinkingEye, ClickingCursor, OnAirLight, Paintbrush, RadarPing, BeatingHeart, WavingHand } from "./LabelIcons";
 import { BlurWords, blurDelay } from "./BlurIn";
@@ -175,8 +176,13 @@ export function NowPlayingTile({ index }: { index: number }) {
               <span className="vinyl-sheen" />
             </div>
           )}
-          <div
-            className="image-edge relative w-14 h-14 rounded-[4px] overflow-hidden flex items-center justify-center"
+          {/* The sleeve opens the track on Spotify, when there's a link */}
+          <a
+            href={track?.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={track?.url ? `Open ${track.title} on Spotify` : undefined}
+            className={`image-edge relative w-14 h-14 rounded-[4px] overflow-hidden flex items-center justify-center ${track?.url ? "transition-transform duration-300 hover:-rotate-3 hover:scale-105" : "pointer-events-none"}`}
             // Opaque while the art loads, so the record and sound waves don't show through
             style={{ boxShadow: "2px 0 6px rgba(0, 0, 0, 0.25)", background: "color-mix(in srgb, var(--text-color) 10%, var(--bg-color))" }}
           >
@@ -188,7 +194,7 @@ export function NowPlayingTile({ index }: { index: number }) {
                 <path d="M12 18V2l7 4" />
               </svg>
             )}
-          </div>
+          </a>
         </div>
         <div className="blur-in" style={blurDelay(150)}>
           <p className="mt-3 text-base font-medium leading-snug line-clamp-2">{track?.title ?? "\u00a0"}</p>
@@ -278,7 +284,8 @@ export function MakeItYoursTile({ index }: { index: number }) {
         {PRESETS.map((color, i) => (
           <button
             key={color}
-            onClick={() => window.dispatchEvent(new CustomEvent("controls:set-bg", { detail: color }))}
+            data-swatch
+            onClick={(e) => window.dispatchEvent(new CustomEvent("controls:set-bg", { detail: { color, ...centreOf(e.currentTarget) } }))}
             className="glass-swatch pop-in aspect-square"
             aria-label={`Set background to ${color}`}
             aria-pressed={bg.toLowerCase() === color.toLowerCase()}
@@ -310,16 +317,76 @@ export function MakeItYoursTile({ index }: { index: number }) {
   );
 }
 
+// A screenshot that trails the cursor while it's over a project row, on devices with a mouse.
+// It lives on <body>: the tiles animate with transforms, which would trap a fixed element.
+function WorkPreview({ active }: { active: number | null }) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Images load on the first hover, so visitors who never hover don't download them
+  const [armed, setArmed] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  useEffect(() => {
+    if (active !== null) setArmed(true);
+  }, [active]);
+
+  // Eases towards the pointer rather than snapping to it
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const target = { x: -999, y: -999 };
+    const pos = { x: -999, y: -999 };
+    let frame = 0;
+    // Runs only until it has caught up with the pointer
+    const tick = () => {
+      pos.x += (target.x - pos.x) * 0.18;
+      pos.y += (target.y - pos.y) * 0.18;
+      el.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+      frame = Math.abs(target.x - pos.x) + Math.abs(target.y - pos.y) > 0.5 ? requestAnimationFrame(tick) : 0;
+    };
+    const onMove = (e: PointerEvent) => {
+      // Beside the cursor, flipping to its left near the right edge of the screen
+      const w = el.offsetWidth;
+      target.x = e.clientX + 24 + w > window.innerWidth ? e.clientX - 24 - w : e.clientX + 24;
+      target.y = Math.min(Math.max(e.clientY - el.offsetHeight / 2, 12), window.innerHeight - el.offsetHeight - 12);
+      if (pos.x === -999) Object.assign(pos, target);
+      if (!frame) frame = requestAnimationFrame(tick);
+    };
+    window.addEventListener("pointermove", onMove);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      cancelAnimationFrame(frame);
+    };
+  }, [mounted]);
+
+  if (!mounted) return null;
+  return createPortal(
+    <div ref={ref} className="work-preview fixed left-0 top-0 z-30 pointer-events-none" aria-hidden="true">
+      {armed &&
+        projects.map((project, i) =>
+          project.preview ? (
+            <div key={project.name} className="work-preview-card image-edge" data-active={active === i || undefined}>
+              <Image src={project.preview} alt="" fill sizes="360px" className="object-cover" />
+            </div>
+          ) : null,
+        )}
+    </div>,
+    document.body,
+  );
+}
+
 export function WorkTile({ index }: { index: number }) {
+  const [active, setActive] = useState<number | null>(null);
   return (
     <Tile index={index} label="Selected work" icon={<ClickingCursor />} className="col-span-2">
+      <WorkPreview active={active} />
       {/* Rows share any spare height evenly, so the list lines up with the tile beside it */}
-      <ul id="work-list" className="flex flex-col flex-1 mt-6 -mx-(--tile-px) -mb-(--tile-py)">
+      <ul id="work-list" className="flex flex-col flex-1 mt-6 -mx-(--tile-px) -mb-(--tile-py)" onPointerLeave={() => setActive(null)}>
         {projects.map((project, i) => (
           <li
             key={project.name}
             className="flex flex-1 items-center justify-between gap-3 px-(--tile-px) py-4"
             style={{ borderTop: "1px solid var(--border-color)" }}
+            onPointerEnter={(e) => setActive(e.pointerType === "mouse" && project.preview ? i : null)}
           >
             <div
               className="blur-in flex flex-1 items-center gap-2 min-w-0 overflow-hidden"
@@ -356,6 +423,20 @@ export function KindWordsTile({ index }: { index: number }) {
   const [current, setCurrent] = useState(0);
   const count = testimonials.length;
   const step = (delta: number) => setCurrent((c) => (c + delta + count) % count);
+
+  // Quotes move on by themselves: a line fills along the control strip and the next quote shows
+  // when it's full. It waits while the tile is off screen, hovered or focused.
+  const tileRef = useRef<HTMLDivElement>(null);
+  const [inView, setInView] = useState(false);
+  const [held, setHeld] = useState(false);
+  useEffect(() => {
+    // The wrapper has no box of its own, so watch the tile around it
+    const el = tileRef.current?.closest(".bento-tile");
+    if (!el) return;
+    const observer = new IntersectionObserver(([entry]) => setInView(entry.isIntersecting), { threshold: 0.4 });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
   const pad = (n: number) => String(n).padStart(2, "0");
   const arrow = "relative w-14 flex items-center justify-center border-l opacity-80 hover:opacity-100 transition-opacity";
   const rule = { borderColor: "var(--border-color)" };
@@ -383,6 +464,14 @@ export function KindWordsTile({ index }: { index: number }) {
 
   return (
     <Tile index={index} label="Kind words" icon={<BeatingHeart />} className="col-span-2">
+      <div
+        ref={tileRef}
+        className="contents"
+        onPointerEnter={(e) => e.pointerType === "mouse" && setHeld(true)}
+        onPointerLeave={() => setHeld(false)}
+        onFocus={() => setHeld(true)}
+        onBlur={() => setHeld(false)}
+      >
       {/* Every quote sits in the same cell so the tile is always as tall as the longest one */}
       <div className="relative grid flex-1 mt-8">
         {testimonials.map((t, i) => (
@@ -410,6 +499,13 @@ export function KindWordsTile({ index }: { index: number }) {
 
       {/* Controls sit in a ruled strip along the foot of the tile, like the grid around it */}
       <div className="relative flex h-14 -mx-(--tile-px) -mb-(--tile-py) mt-10 border-t" style={{ ...rule, ...(stripHeight ? { height: stripHeight } : {}) }}>
+        <span
+          key={current}
+          className="quote-timer"
+          aria-hidden="true"
+          style={{ animationPlayState: inView && !held ? "running" : "paused" }}
+          onAnimationEnd={() => step(1)}
+        />
         <span className="tile-label flex items-center px-(--tile-px) mr-auto tabular-nums" aria-live="polite">
           {pad(current + 1)} / {pad(count)}
         </span>
@@ -419,6 +515,7 @@ export function KindWordsTile({ index }: { index: number }) {
         <button onClick={() => step(1)} className={arrow} style={rule} aria-label="Next quote">
           <img src="/images/right.svg" alt="" width={16} height={10} style={{ filter: "invert(var(--svg-invert))" }} />
         </button>
+      </div>
       </div>
     </Tile>
   );

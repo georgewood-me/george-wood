@@ -38,7 +38,7 @@ export default function Home() {
         <FilmsTile index={7} />
       </main>
 
-      <ControlPanel containerWidth={CONTAINER_WIDTH} desktopTop={20} />
+      <ControlPanel containerWidth={CONTAINER_WIDTH} />
     </div>
   );
 }

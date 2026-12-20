@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import ColourPicker from "./ColourPicker";
 
 export const PRESETS = ["#0038FF", "#000000", "#FFFFFF", "#E50000", "#E28C00", "#06CA1D", "#06BDCA", "#CA06CA"];
@@ -43,6 +44,19 @@ function textColorForBg(bg: string) {
   return luminance(bg) > 0.179 ? "#000000" : "#ffffff";
 }
 
+// Blends two hex colours, a share of the way from the first to the second
+function mixHex(a: string, b: string, amount: number) {
+  const channel = (hex: string, i: number) => parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16);
+  return `#${[0, 1, 2]
+    .map((i) => Math.round(channel(a, i) + (channel(b, i) - channel(a, i)) * amount).toString(16).padStart(2, "0"))
+    .join("")}`;
+}
+
+// A key in a small square, showing a button's keyboard shortcut (hidden on touch screens)
+function Keycap({ children }: { children: ReactNode }) {
+  return <kbd className="keycap">{children}</kbd>;
+}
+
 function Slider({
   label,
   value,
@@ -79,7 +93,20 @@ function Slider({
   );
 }
 
-export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: { containerWidth?: number; desktopTop?: number }) {
+// Where a colour wipe starts: the middle of the swatch, which also works for keyboard clicks
+// The drawer's width, and how it (and the button riding beside it) slides in
+const DRAWER_WIDTH = 360;
+const DRAWER_MS = 450;
+const DRAWER_EASE = "cubic-bezier(0.32, 0.72, 0, 1)";
+
+type Wipe = { ready: Promise<void>; finished: Promise<void>; skipTransition: () => void };
+
+export function centreOf(el: Element) {
+  const r = el.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}
+
+export default function ControlPanel({ containerWidth = 640 }: { containerWidth?: number }) {
   const [open, setOpen] = useState(false);
   const [panelVisible, setPanelVisible] = useState(false);
   const [bg, setBg] = useState(DEFAULTS.bg);
@@ -101,7 +128,6 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
   const [toastMessage, setToastMessage] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [isDesktop, setIsDesktop] = useState(false);
   const [isMobile, setIsMobile] = useState(true);
   const panelRef = useRef<HTMLDivElement>(null);
   // On phones the sheet is anchored to the bottom, so growing would push its top edge up. Its height
@@ -111,20 +137,17 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
     setSheetHeight(open && isMobile ? panelRef.current?.offsetHeight ?? null : null);
   }, [open, isMobile]);
   const btnRef = useRef<HTMLButtonElement>(null);
+  // Tablets and desktops get the panel as a drawer down the right-hand side; phones get a bottom sheet
+  const drawer = !isMobile;
+  // The drawer sits a shade off the page colour, so it reads as its own surface beside the content
+  const drawerBg = mixHex(bg.length === 7 ? bg : DEFAULTS.bg, textColor, 0.07);
 
   useEffect(() => {
-    const mqDesktop = window.matchMedia("(min-width: 1024px)");
     const mqMobile = window.matchMedia("(max-width: 767px)");
-    setIsDesktop(mqDesktop.matches);
     setIsMobile(mqMobile.matches);
-    const onDesktop = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
     const onMobile = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    mqDesktop.addEventListener("change", onDesktop);
     mqMobile.addEventListener("change", onMobile);
-    return () => {
-      mqDesktop.removeEventListener("change", onDesktop);
-      mqMobile.removeEventListener("change", onMobile);
-    };
+    return () => mqMobile.removeEventListener("change", onMobile);
   }, []);
 
   useEffect(() => {
@@ -157,7 +180,12 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
 
   // Lets other parts of the page (like the bento's "Make it yours" tile) drive the panel
   useEffect(() => {
-    const onSetBg = (e: Event) => setBg((e as CustomEvent<string>).detail);
+    // Detail is a colour, or { color, x, y } to wash it in from where it was clicked
+    const onSetBg = (e: Event) => {
+      const detail = (e as CustomEvent<string | { color: string; x: number; y: number }>).detail;
+      if (typeof detail === "string") changeBgRef.current(detail);
+      else changeBgRef.current(detail.color, { x: detail.x, y: detail.y });
+    };
     window.addEventListener("controls:set-bg", onSetBg);
     window.addEventListener("controls:open", openPanel);
     return () => {
@@ -169,12 +197,84 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
   function closePanel() {
     setPanelVisible(false);
     if (closeTimer.current) clearTimeout(closeTimer.current);
-    closeTimer.current = setTimeout(() => setOpen(false), 350);
+    closeTimer.current = setTimeout(() => setOpen(false), DRAWER_MS);
   }
+
+  // A new background washes across the page from the swatch that was clicked, where the
+  // browser supports view transitions; elsewhere, or with reduced motion, it simply changes
+  function changeBg(color: string, origin?: { x: number; y: number }) {
+    const doc = document as Document & { startViewTransition?: (update: () => void) => Wipe };
+    if (!origin || !doc.startViewTransition || color.toLowerCase() === bg.toLowerCase() || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setBg(color);
+      return;
+    }
+    const { x, y } = origin;
+    const radius = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
+    const transition = doc.startViewTransition(() => flushSync(() => setBg(color)));
+    wipeRef.current = transition;
+    transition.finished.finally(() => {
+      if (wipeRef.current === transition) wipeRef.current = null;
+    });
+    transition.ready.then(() => {
+      document.documentElement.animate(
+        { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] },
+        { duration: 550, easing: "cubic-bezier(0.4, 0, 0.2, 1)", pseudoElement: "::view-transition-new(root)" },
+      );
+    });
+  }
+  // While a wipe runs, presses land on the page as a whole rather than on what's under the pointer.
+  // So a press finishes the running wipe at once and, if it was on a swatch, picks that swatch,
+  // letting people run through the colours as fast as they like.
+  const wipeRef = useRef<Wipe | null>(null);
+  const pressedDuringWipe = useRef(false);
+  useEffect(() => {
+    function onPress(e: PointerEvent) {
+      const wipe = wipeRef.current;
+      if (!wipe) return;
+      pressedDuringWipe.current = true;
+      wipe.skipTransition();
+      const swatch = [...document.querySelectorAll<HTMLElement>("[data-swatch]")].find((el) => {
+        const r = el.getBoundingClientRect();
+        return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      });
+      swatch?.click();
+    }
+    window.addEventListener("pointerdown", onPress, true);
+    return () => window.removeEventListener("pointerdown", onPress, true);
+  }, []);
+  const changeBgRef = useRef(changeBg);
+  changeBgRef.current = changeBg;
+
+  // Keyboard shortcuts: C opens and closes the panel, R randomises, Esc closes; while it's open,
+  // X resets, S saves and L copies the share link
+  const shortcutsRef = useRef({ togglePanel, closePanel, randomize, reset, save, share, open });
+  shortcutsRef.current = { togglePanel, closePanel, randomize, reset, save, share, open };
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+      if (e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]")) return;
+      const { togglePanel, closePanel, randomize, reset, save, share, open } = shortcutsRef.current;
+      const key = e.key.toLowerCase();
+      if (key === "escape" && open) closePanel();
+      else if (key === "c") togglePanel();
+      else if (key === "r") randomize();
+      // The rest act on the panel, so only while it's open
+      else if (open && key === "x") reset();
+      else if (open && key === "s") save();
+      else if (open && key === "l") share();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
     function handleClick(e: MouseEvent) {
+      // A press during a wipe lands on the page as a whole, not on the panel, so don't close for it
+      if (pressedDuringWipe.current) {
+        pressedDuringWipe.current = false;
+        return;
+      }
       if (
         panelRef.current?.contains(e.target as Node) ||
         btnRef.current?.contains(e.target as Node)
@@ -192,7 +292,8 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
     }
   }, [open, isMobile]);
 
-  useEffect(() => {
+  // A layout effect, so the new colours are on the page before a view transition captures it
+  useLayoutEffect(() => {
     const root = document.documentElement;
     root.style.setProperty("--bg-color", bg);
     root.style.setProperty("--bg-color-translucent", `${bg}B3`);
@@ -245,6 +346,12 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
     setFinish(FINISHES[Math.floor(Math.random() * FINISHES.length)].name);
   }
 
+  // Keeps the settings and closes the panel, so you can browse the site with them
+  function save() {
+    closePanel();
+    showToast("Settings saved");
+  }
+
   function share() {
     const params = new URLSearchParams({
       bg, n: String(noise), ns: String(noiseSpeed), w: String(waves),
@@ -292,13 +399,14 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
 
   const panelContent = (
     <>
-      <div className="mb-5">
+      <div className={drawer ? "mb-6" : "mb-5"}>
         <div className="tile-label mb-2">Background</div>
-        <div className="grid grid-cols-9 gap-2">
+        <div className={`grid ${drawer ? "grid-cols-8" : "grid-cols-9"} gap-2`}>
           {PRESETS.map((color) => (
             <button
               key={color}
-              onClick={() => setBg(color)}
+              data-swatch
+              onClick={(e) => changeBg(color, centreOf(e.currentTarget))}
               aria-pressed={bg === color}
               className="glass-swatch aspect-square transition-opacity hover:opacity-80"
               style={{
@@ -309,6 +417,8 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
               }}
             />
           ))}
+          {/* The drawer has room to keep the picker open, so only the sheet has a button for it */}
+          {!drawer && (
           <button
             onClick={() => setPickerOpen((o) => !o)}
             aria-expanded={pickerOpen}
@@ -338,13 +448,14 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
               <line x1="5" y1="12" x2="19" y2="12" />
             </svg>
           </button>
+          )}
         </div>
         {/* Grows open from nothing to its full height and fades in, rather than appearing at once.
             The inner padding leaves room for the field's thumb at the edges while it's clipped. */}
         <div
           className="grid transition-[grid-template-rows,opacity] duration-300 ease-out motion-reduce:transition-none"
-          style={{ gridTemplateRows: pickerOpen ? "1fr" : "0fr", opacity: pickerOpen ? 1 : 0 }}
-          inert={!pickerOpen}
+          style={{ gridTemplateRows: pickerOpen || drawer ? "1fr" : "0fr", opacity: pickerOpen || drawer ? 1 : 0 }}
+          inert={!pickerOpen && !drawer}
         >
           <div className="min-h-0 overflow-hidden -mx-2 px-2">
             <ColourPicker value={bg} onChange={setBg} />
@@ -352,7 +463,7 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
         </div>
       </div>
 
-      <div className="mb-5">
+      <div className={drawer ? "mb-6" : "mb-5"}>
         <div className="tile-label mb-2">Typeface</div>
         <div className="grid grid-cols-3 gap-2">
           {FONTS.map((f) => (
@@ -375,7 +486,7 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
       </div>
 
       {/* Finish and Container are short rows of options, so on desktop they share a line */}
-      <div className="mb-5 grid lg:grid-cols-2 gap-x-4 gap-y-5">
+      <div className={`${drawer ? "mb-6" : "mb-5"} grid lg:grid-cols-2 gap-x-4 gap-y-5`}>
       <div>
         <div className="tile-label mb-2">Finish</div>
         <div className="flex gap-2">
@@ -440,8 +551,57 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
     </>
   );
 
-  // The action bar stays pinned to the bottom of the panel; only the settings above it scroll
-  const panelFooter = (
+  // The drawer's actions: full-size buttons, each showing its shortcut
+  const drawerButton = "glass-btn h-11 flex items-center gap-2 pl-3 pr-2.5 rounded-[4px] hover:opacity-100";
+  const drawerFooter = (
+    <div className="shrink-0 grid grid-cols-2 gap-2 p-5" style={{ borderTop: "1px solid var(--border-color)" }}>
+      <button onClick={randomize} className={`${drawerButton} opacity-80`} style={{ borderRadius: 4 }}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M16 3h5v5" />
+          <path d="M4 20L21 3" />
+          <path d="M21 16v5h-5" />
+          <path d="M15 15l6 6" />
+          <path d="M4 4l5 5" />
+        </svg>
+        <span className="mr-auto">Random</span>
+        <Keycap>R</Keycap>
+      </button>
+      <button onClick={reset} className={`${drawerButton} opacity-80`} style={{ borderRadius: 4 }}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+          <path d="M3 3v5h5" />
+        </svg>
+        <span className="mr-auto">Reset</span>
+        <Keycap>X</Keycap>
+      </button>
+      <button onClick={save} className={`${drawerButton} opacity-80`} style={{ borderRadius: 4 }}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+          <polyline points="17 21 17 13 7 13 7 21" />
+          <polyline points="7 3 7 8 15 8" />
+        </svg>
+        <span className="mr-auto">Save</span>
+        <Keycap>S</Keycap>
+      </button>
+      {/* The primary action: sharing your version is what the panel builds up to */}
+      <button
+        onClick={share}
+        className="h-11 flex items-center gap-2 pl-3 pr-2.5 rounded-[4px] font-medium hover:opacity-85 transition-opacity"
+        style={{ borderRadius: 4, background: "var(--text-color)", color: "var(--bg-color)" }}
+      >
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+          <polyline points="16 6 12 2 8 6" />
+          <line x1="12" y1="2" x2="12" y2="15" />
+        </svg>
+        <span className="mr-auto">Share</span>
+        <Keycap>L</Keycap>
+      </button>
+    </div>
+  );
+
+  // The sheet's action bar stays pinned to its bottom; only the settings above it scroll
+  const sheetFooter = (
     <>
       <div className={`shrink-0 flex gap-2 px-5 pt-5 ${isMobile ? "pb-8" : "pb-5"}`} style={{ borderTop: "1px solid var(--border-color)" }}>
         <button
@@ -470,7 +630,7 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
           </svg>
         </button>
         <button
-          onClick={() => { closePanel(); showToast("Settings saved"); }}
+          onClick={save}
           className="glass-btn flex-1 h-9 flex items-center justify-center gap-1.5 rounded-[4px] opacity-80 hover:opacity-100"
           style={{ borderRadius: 4 }}
         >
@@ -523,38 +683,44 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
       <button
         ref={btnRef}
         onClick={togglePanel}
-        className="glass-surface fixed top-[20px] right-[16px] w-[40px] h-[40px] rounded-[4px] z-70 flex items-center justify-center hover:opacity-100 transition-opacity"
+        className="glass-surface fixed top-[20px] right-[16px] w-[40px] h-[40px] rounded-[4px] z-70 flex items-center justify-center"
         style={{
           color: "var(--text-color)",
           ...(!flat ? {} : {
             border: "1px solid var(--border-color)",
             background: "var(--bg-color)",
           }),
-          ...(isDesktop ? {
-            // Inset from the container edge by the tile padding, so it lines up with the content below
-            left: `calc(${align === "left" ? `min(${containerWidth}px, 100vw)` : align === "center" ? `min(50vw + ${containerWidth / 2}px, 100vw)` : "100vw"} - 36px - var(--tile-px))`,
-            top: desktopTop,
-            right: "auto",
-            transition: "left 0.4s ease",
+          // Pinned to the right edge; beside the drawer it rides along its left edge, in step with it
+          ...(drawer ? {
+            transition: `transform ${DRAWER_MS}ms ${DRAWER_EASE}`,
+            transform: panelVisible ? `translateX(-${DRAWER_WIDTH}px)` : "none",
           } : {}),
         }}
         aria-label="Toggle control panel"
       >
-        {open ? (
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-            <line x1="4" y1="4" x2="20" y2="20" />
-            <line x1="20" y1="4" x2="4" y2="20" />
-          </svg>
-        ) : (
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-            <line x1="4" y1="21" x2="4" y2="3" />
-            <line x1="12" y1="21" x2="12" y2="3" />
-            <line x1="20" y1="21" x2="20" y2="3" />
-            <line x1="1" y1="14" x2="7" y2="14" />
-            <line x1="9" y1="8" x2="15" y2="8" />
-            <line x1="17" y1="16" x2="23" y2="16" />
-          </svg>
-        )}
+        {/* The sliders turn into a cross as the panel opens, and back as it closes */}
+        <svg
+          width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+          className="absolute transition-[opacity,transform] duration-300 ease-out"
+          style={{ opacity: panelVisible ? 0 : 1, transform: panelVisible ? "rotate(-90deg) scale(0.6)" : "none" }}
+          aria-hidden="true"
+        >
+          <line x1="4" y1="21" x2="4" y2="3" />
+          <line x1="12" y1="21" x2="12" y2="3" />
+          <line x1="20" y1="21" x2="20" y2="3" />
+          <line x1="1" y1="14" x2="7" y2="14" />
+          <line x1="9" y1="8" x2="15" y2="8" />
+          <line x1="17" y1="16" x2="23" y2="16" />
+        </svg>
+        <svg
+          width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+          className="absolute transition-[opacity,transform] duration-300 ease-out"
+          style={{ opacity: panelVisible ? 1 : 0, transform: panelVisible ? "none" : "rotate(90deg) scale(0.6)" }}
+          aria-hidden="true"
+        >
+          <line x1="4" y1="4" x2="20" y2="20" />
+          <line x1="20" y1="4" x2="4" y2="20" />
+        </svg>
       </button>
 
       {open && (
@@ -576,20 +742,26 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
             className={
               isMobile
                 ? "glass-surface fixed bottom-0 left-0 right-0 z-60 flex flex-col overflow-hidden text-xs"
-                : "glass-surface fixed z-60 w-[350px] flex flex-col overflow-hidden text-xs rounded-[4px]"
+                : "glass-surface fixed z-60 top-0 right-0 bottom-0 flex flex-col overflow-hidden text-xs"
             }
             style={{
               color: "var(--text-color)",
               ...(!flat ? {} : { backgroundColor: "var(--bg-color)" }),
-              transition: isMobile
-                ? "opacity 0.35s, transform 0.35s"
-                : "opacity 0.35s, transform 0.35s, left 0.4s ease",
-              opacity: panelVisible ? 1 : 0,
-              transform: panelVisible
-                ? "translateY(0)"
-                : isMobile
-                  ? "translateY(100%)"
-                  : "translateY(8px)",
+              // In Flat, the drawer takes its own shade, and everything inside it that cuts out
+              // the page colour (like the gap round a selected swatch) uses that shade instead
+              ...(drawer && flat ? ({ "--bg-color": drawerBg, backgroundColor: drawerBg, width: DRAWER_WIDTH } as CSSProperties) : {}),
+              ...(drawer && !flat ? { width: DRAWER_WIDTH } : {}),
+              ...(isMobile
+                ? {
+                    transition: "opacity 0.35s, transform 0.35s",
+                    opacity: panelVisible ? 1 : 0,
+                    transform: panelVisible ? "translateY(0)" : "translateY(100%)",
+                  }
+                : {
+                    // A drawer the full height of the screen, sliding in from the right edge
+                    transition: `transform ${DRAWER_MS}ms ${DRAWER_EASE}`,
+                    transform: panelVisible ? "translateX(0)" : "translateX(100%)",
+                  }),
               ...(isMobile
                 ? {
                     ...(!flat ? {} : { borderTop: "1px solid var(--border-color)" }),
@@ -598,24 +770,28 @@ export default function ControlPanel({ containerWidth = 640, desktopTop = 20 }: 
                     ...(sheetHeight ? { height: sheetHeight } : {}),
                   }
                 : {
-                    ...(!flat ? {} : { border: "1px solid var(--border-color)" }),
-                    top: isDesktop ? desktopTop + 48 : 68,
-                    // Scroll rather than run off shorter screens, e.g. with the colour picker open
-                    maxHeight: `calc(100vh - ${(isDesktop ? desktopTop + 48 : 68) + 20}px)`,
-                    right: isDesktop ? "auto" : 16,
-                    ...(isDesktop
-                      ? {
-                          left: `calc(${align === "left" ? `min(${containerWidth}px, 100vw)` : align === "center" ? `min(50vw + ${containerWidth / 2}px, 100vw)` : "100vw"} - 346px - var(--tile-px))`,
-                        }
-                      : {}),
+                    // Only its inner edge shows; Frosted keeps its glass edge colour
+                    borderWidth: "0 0 0 1px",
+                    borderStyle: "solid",
+                    ...(flat ? { borderColor: "var(--border-color)" } : {}),
                   }),
             }}
           >
+            {/* A slim title bar; the button outside the drawer's edge closes it, as does Esc */}
+            {drawer && (
+              <div className="shrink-0 h-12 flex items-center justify-between px-5" style={{ borderBottom: "1px solid var(--border-color)" }}>
+                <span className="tile-label">Make it yours</span>
+                <span className="keycap-hint flex items-center gap-1.5 text-[11px] opacity-60">
+                  Close <Keycap>Esc</Keycap>
+                </span>
+              </div>
+            )}
+
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pt-5">
             {panelContent}
             </div>
 
-            {panelFooter}
+            {drawer ? drawerFooter : sheetFooter}
           </div>
         </>
       )}

@@ -1,16 +1,19 @@
 export const projects = [
   {
     name: "Tom Dixon",
+    preview: "/screens/td01.png",
     awards: ["W3 Awards ×4"],
     url: "https://www.tomdixon.net/",
   },
   {
     name: "Belstaff",
+    preview: "/screens/belstaff01.png",
     awards: ["W3 Awards ×3"],
     url: "https://belstaff.com/",
   },
   {
     name: "Somewhere Good",
+    preview: "/screens/sg01.png",
     awards: ["Awwwards Honourable Mention"],
     url: "https://somewheregood.studio/",
   },
